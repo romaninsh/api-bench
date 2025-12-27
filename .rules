@@ -1,0 +1,22 @@
+Project: api-bench - API benchmarking tool
+
+Structure:
+- examples/ - individual test files implementing single aspects
+- src/ - crates for reusable components (single_threaded_limiter.rs, request_producer.rs, etc)
+- main tool combines examples functionality
+
+Dependencies: tokio, reqwest, clap, anyhow, futures, serde_json
+
+Completed:
+- test1.rs: HTTP server on :8080 with /health, /auth, /payload endpoints
+  - clap args: -d (delay, default 0.1s), -n (threads, default 1)
+  - /auth returns UUID token, stores in HashMap
+  - /payload requires Bearer token, waits delay, returns sequential number
+  - reports served requests per second with human readable duration
+  - uses warp, uuid, rust_decimal
+- test2.rs: HTTP client for benchmarking
+  - checks /health, gets token from /auth, sends -n requests to /payload
+  - outputs RPS stats every second, final average
+  - clap args: -n (requests, default 1000), --url (server URL), -t (timeout seconds, default 10)
+
+Next: define specific aspects to implement in test3, test4, etc
