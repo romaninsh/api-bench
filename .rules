@@ -15,8 +15,8 @@ Completed:
   - reports served requests per second with human readable duration
   - uses warp, uuid, rust_decimal
 - test2.rs: HTTP client for benchmarking
-  - checks /health, gets token from /auth, sends -n requests to /payload
-  - outputs RPS stats every second, final average
-  - clap args: -n (requests, default 1000), --url (server URL), -t (timeout seconds, default 10)
+  - checks /health, gets token from /auth, sends -n requests to /payload or runs continuously
+  - outputs RPS stats every second, final average, error tracking with colors
+  - clap args: -n (requests, optional), --url (server URL), -t (timeout seconds, default 10), -r (expected rate limit decimal, default 10)
 
 Next: define specific aspects to implement in test3, test4, etc

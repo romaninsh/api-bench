@@ -2,14 +2,15 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::Parser;
 use colored::*;
+use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, Semaphore};
-use tokio::time::{Duration, interval, sleep};
+use tokio::time::{interval, sleep};
 use uuid::Uuid;
 use warp::Filter;
 
@@ -23,19 +24,22 @@ struct Args {
         help = "Delay in seconds for each payload request"
     )]
     d: Decimal,
+    #[arg(short, long, default_value = "1", help = "Number of threads")]
+    n: usize,
     #[arg(
         short,
         long,
-        default_value = "1",
-        help = "Number of threads (unused but kept for compatibility)"
+        default_value = "10",
+        help = "Rate limit: requests per second per auth token"
     )]
-    n: usize,
+    r: u64,
 }
 
 type TokenStore = Arc<RwLock<HashMap<String, bool>>>;
 type Counter = Arc<RwLock<u64>>;
 type AuthCounter = Arc<RwLock<u64>>;
 type ConcurrencyLimiter = Arc<Semaphore>;
+type RateLimiter = Arc<DashMap<String, Vec<Instant>>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -45,6 +49,7 @@ async fn main() -> Result<()> {
     let counter: Counter = Arc::new(RwLock::new(0));
     let auth_counter: AuthCounter = Arc::new(RwLock::new(0));
     let limiter: ConcurrencyLimiter = Arc::new(Semaphore::new(args.n));
+    let rate_limiter: RateLimiter = Arc::new(DashMap::new());
     let start_time = Instant::now();
 
     let health = warp::path("health")
@@ -64,15 +69,17 @@ async fn main() -> Result<()> {
         .and(with_counter(counter.clone()))
         .and(with_delay(delay))
         .and(with_limiter(limiter.clone()))
+        .and(with_rate_limiter(rate_limiter.clone(), args.r))
         .and_then(handle_payload);
 
     let routes = health.or(auth).or(payload);
 
     println!(
-        "[{}] Server listening on port 8080 with {} threads, delay {}s",
+        "[{}] Server listening on port 8080 with {} threads, delay {}s, rate limit {} req/s per token",
         Utc::now().format("%Y-%m-%d %H:%M:%S").to_string().blue(),
         args.n,
-        args.d
+        args.d,
+        args.r
     );
 
     // Start stats reporter
@@ -109,6 +116,20 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Cleanup rate limiter periodically
+    let cleanup_rate_limiter = rate_limiter.clone();
+    tokio::spawn(async move {
+        let mut interval = interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let now = Instant::now();
+            cleanup_rate_limiter.retain(|_, timestamps| {
+                timestamps.retain(|&ts| now.duration_since(ts).as_secs() < 60);
+                !timestamps.is_empty()
+            });
+        }
+    });
+
     warp::serve(routes).run(([127, 0, 0, 1], 8080)).await;
 
     Ok(())
@@ -138,6 +159,15 @@ fn with_limiter(
     warp::any().map(move || limiter.clone())
 }
 
+fn with_rate_limiter(
+    rate_limiter: RateLimiter,
+    rate_limit: u64,
+) -> impl Filter<Extract = (RateLimiter, u64), Error = std::convert::Infallible> + Clone {
+    warp::any()
+        .map(move || rate_limiter.clone())
+        .and(warp::any().map(move || rate_limit))
+}
+
 fn with_auth_counter(
     auth_counter: AuthCounter,
 ) -> impl Filter<Extract = (AuthCounter,), Error = std::convert::Infallible> + Clone {
@@ -163,6 +193,8 @@ async fn handle_payload(
     counter: Counter,
     delay: Decimal,
     limiter: ConcurrencyLimiter,
+    rate_limiter: RateLimiter,
+    rate_limit: u64,
 ) -> Result<warp::reply::WithStatus<warp::reply::Json>, warp::Rejection> {
     let _permit = limiter.acquire().await.unwrap();
     let token = auth_header.strip_prefix("Bearer ").unwrap_or(&auth_header);
@@ -171,6 +203,29 @@ async fn handle_payload(
         return Ok(warp::reply::with_status(
             warp::reply::json(&json!({"error": "Unauthorized"})),
             warp::http::StatusCode::UNAUTHORIZED,
+        ));
+    }
+
+    // Rate limiting check
+    let now = Instant::now();
+    let mut should_rate_limit = false;
+
+    rate_limiter
+        .entry(token.to_string())
+        .and_modify(|timestamps| {
+            timestamps.retain(|&ts| now.duration_since(ts).as_secs() < 1);
+            if timestamps.len() >= rate_limit as usize {
+                should_rate_limit = true;
+            } else {
+                timestamps.push(now);
+            }
+        })
+        .or_insert_with(|| vec![now]);
+
+    if should_rate_limit {
+        return Ok(warp::reply::with_status(
+            warp::reply::json(&json!({"error": "Rate limit exceeded"})),
+            warp::http::StatusCode::TOO_MANY_REQUESTS,
         ));
     }
 
