@@ -17,6 +17,82 @@ Completed:
 - test2.rs: HTTP client for benchmarking
   - checks /health, gets token from /auth, sends -n requests to /payload or runs continuously
   - outputs RPS stats every second, final average, error tracking with colors
-  - clap args: -n (requests, optional), --url (server URL), -t (timeout seconds, default 10), -r (expected rate limit decimal, default 10)
+  - clap args: -n (requests, default 1000), --url (server URL), -t (timeout seconds, default 10), -r (expected rate limit decimal, default 10)
+- test3.rs: Channel-based concurrent HTTP client with generic metadata
+  - uses PayloadInfiniteTester to generate requests with round-robin auth tokens
+  - uses BasicConcurrentRequestExecutor for concurrent request processing with exponential backoff
+  - tracks end-to-end latency via timestamped metadata (created_at -> received_at)
+  - outputs RPS stats every second, final summary with latency metrics
+  - clap args: -a (auth tokens, default 3), -n (requests, optional), --url (server URL), -t (timeout seconds), -c (concurrency threads, default 5)
 
-Next: define specific aspects to implement in test3, test4, etc
+Architecture:
+- src/payload_infinite_tester.rs: Generic channel producer for HTTP requests
+- src/basic_concurrent_request_executor.rs: Generic request executor with rate limit retry logic
+- src/rate_limited_concurrent_request_executor.rs: Rate-limited executor with shared dampener state
+- Channel pipeline: PayloadInfiniteTester -> BasicConcurrentRequestExecutor -> test3 consumer
+- Channel pipeline: PayloadInfiniteTester -> RateLimitedConcurrentRequestExecutor -> test4 consumer
+- PayloadResponse<T> moved to lib.rs for shared use
+
+Completed:
+- test4.rs: Rate-limited concurrent HTTP client using RateLimitedConcurrentRequestExecutor
+  - clap args: -a (auth tokens), -n (requests, optional), --url (server URL), -t (timeout), -c (concurrency), -r (rate limit, default 10), --no-dampener (disable dampener)
+  - uses shared rate limiting state across all threads with per-thread delay calculation
+  - dampener enabled by default, tracks actual vs expected completion rates
+  - rate limit mandatory decimal arg, dampener adjustments shared across threads
+
+- TUI Implementation (main.rs + src/ui/):
+  - ratatui-based terminal interface with real-time parameter control
+  - src/ui/history.rs: TimeSeries storage for 5-minute rolling history using Decimal precision
+  - src/ui/graph.rs: Dynamic histogram renderer adapting to terminal width
+  - Parameters panel: spawner rate, auth tokens, concurrency, rate limit, dampener toggle
+  - Stats panel: 1-minute/average metrics for all performance indicators
+  - Dynamic histogram: Green RPS (sub-block precision ▁▂▃▄▅▆▇█), Yellow retries, Red errors (overlaid)
+  - Y-axis: Power-of-2 scaling with proportional label positioning
+  - X-axis: Time labels (0, ¼m, ½m, ¾m, 1m, 2m) showing seconds ago
+  - Controls: Arrow keys/hjkl navigation, +/- adjustment, Enter apply, r start/stop, p pause spawner, ? help
+  - Help system: Scrollable with horizontal/vertical navigation
+  - Log panel: Status tracking with color coding
+
+- DataPoint Implementation (src/ui/history.rs):
+  - DataPoint trait with new_sample(), get_value(), reset() methods
+  - DurationPoint: accumulative counting (requests, retries, errors)
+  - AveragePoint: total/count tracking for latency metrics
+  - TimeSeries<T> with proper second alignment using SystemTime UNIX epoch
+  - VecDeque<T> stores data points without timestamps (1-second resolution assumed)
+  - last_second tracking ensures proper bucket creation on second boundaries
+  - Auto-shifting: get_last_n_seconds() shifts data left when time progresses
+  - Timeline accuracy maintained even during data gaps (empty seconds show as None)
+  - HistoryManager uses DurationPoint for RPS/retries/errors, AveragePoint for latencies
+  - Unit tests validate accumulation and second-boundary behavior
+
+- Real-Time UI Updates (main.rs + sample_data.rs):
+  - stats.changed Arc<Mutex<bool>> flag triggers UI redraws
+  - 60 FPS event polling (~16ms intervals) checks for changes
+  - Sample data threads set changed=true on history updates
+  - UI resets changed=false after redraw, preventing unnecessary renders
+  - Threaded sample data generators with realistic RPS/retry/error patterns
+  - Proper timing: threads track elapsed seconds and advance pattern index accordingly
+  - Zero-value handling: threads sleep full second even when no events to push
+  - Arc<Mutex<HistoryManager>> enables thread-safe concurrent updates
+
+- Log System (src/ui/log.rs):
+  - LogBuffer with VecDeque storage, max 1000 entries
+  - LogEntry with Instant timestamp and LogLevel (Info/Warning/Error)
+  - Formatted display: "[-00:03] Error: message" showing elapsed time
+  - Thread-safe Arc<Mutex<LogBuffer>> integration with UI and sample threads
+  - Real-time log display in UI log panel with automatic scrolling
+  - Action logging: parameter changes, benchmark start/stop, spawner pause/resume
+  - Global logging functions: log_info(), log_warning(), log_error()
+  - PageUp/PageDown scrolling through log history
+
+- History Manager Refactor (src/ui/history_manager.rs):
+  - Centralized interface for all historic data access
+  - Global history() function returns Arc<Mutex<HistoryManager>>
+  - API methods: spawner_hit(), retry_hit(), error_hit(), request_latency(), response_latency()
+  - Get methods: spawner_get_slice(), retry_get_slice(), error_get_slice()
+  - Simplified TimeSeries: no time knowledge, just shift(seconds) method
+  - Centralized timeline shifting: all series shift together when seconds elapse
+  - Private TimeSeries access through HistoryManager interface only
+  - Sample threads use: history().spawner_hit() instead of direct series access
+
+Next: Connect TUI to actual benchmark engines, implement real-time stats collection

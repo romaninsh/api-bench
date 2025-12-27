@@ -26,17 +26,42 @@ Test2 is an adaptive benchmarking client that tests API servers with intelligent
 - `cargo run --example test2 -- -r 5 -t 60` - Continuous testing for 1 minute starting at 5 req/s with automatic rate optimization
 - `cargo run --example test2 -- --url http://api.example.com:9000 -n 50` - Benchmark external API server with 50 requests
 
+## Test3 - Channel-Based Concurrent Client
+
+Test3 demonstrates a sophisticated channel-based architecture for high-performance API benchmarking. It uses generic channels to pipeline request generation, concurrent execution, and response processing with detailed latency tracking and rate limiting detection.
+
+### Examples
+
+- `cargo run --example test3 -- -n 100 -a 3 -c 5` - Process 100 requests using 3 auth tokens with 5 concurrent threads
+- `cargo run --example test3 -- -t 30 -a 5 -c 10` - Run continuously for 30 seconds with 5 tokens and 10 concurrent workers
+- `cargo run --example test3 -- -n 500 -a 2 -c 3` - Send 500 requests with minimal concurrency using 2 auth tokens
+- `cargo run --example test3 -- --url http://api.example.com -t 60 -a 4` - Benchmark external server for 1 minute with 4 tokens
+- `cargo run --example test3 -- -a 1 -c 1 -n 50` - Single-threaded sequential processing with one auth token
+
 ## Architecture
 
-The tool uses a two-component architecture where test1 serves as a configurable API server and test2 acts as an intelligent benchmarking client. The server implements realistic API patterns including health checks, token-based authentication, and payload delivery with configurable delays. The client features adaptive rate limiting that learns server capacity and optimizes request throughput while minimizing rate limit errors.
+The tool uses a multi-component architecture with both sequential and channel-based clients:
+
+**Test1 (Server)**: Configurable API server with realistic patterns including health checks, token-based authentication, payload delivery with delays, and per-token rate limiting.
+
+**Test2 (Sequential Client)**: Single-threaded adaptive client with intelligent rate limiting detection that learns server capacity and optimizes throughput.
+
+**Test3 (Channel Architecture)**: Advanced concurrent client using generic channels:
+
+- `PayloadInfiniteTester<T>`: Generic request generator with round-robin auth token distribution
+- `BasicConcurrentRequestExecutor<T>`: Concurrent processor with exponential backoff retry logic for rate limiting
+- Generic metadata system for end-to-end latency tracking via timestamped requests
+- Real-time statistics with RPS monitoring and latency analysis
 
 ## Dependencies
 
-- **tokio** - Async runtime for concurrent request handling
+- **tokio** - Async runtime for concurrent request handling and channel operations
 - **reqwest** - HTTP client for benchmarking requests
-- **warp** - Web server framework for API endpoints
-- **clap** - Command-line argument parsing
+- **warp** - Web server framework with concurrent request processing
+- **clap** - Command-line argument parsing with derive macros
 - **rust_decimal** - Precise decimal arithmetic for timing and rates
-- **dashmap** - Concurrent hashmap for rate limiting state
-- **colored** - Terminal output coloring for error reporting
-- **chrono** - Date/time handling for server logging
+- **dashmap** - Concurrent hashmap for rate limiting state management
+- **colored** - Terminal output coloring for error reporting and statistics
+- **chrono** - Date/time handling for server logging and timestamps
+- **uuid** - Authentication token generation
+- **serde_json** - JSON serialization for API responses

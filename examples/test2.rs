@@ -211,11 +211,9 @@ async fn main() -> Result<()> {
     let payload_url = format!("{}/payload", args.url);
     let auth_header = format!("Bearer {}", token);
 
-    let mut handles = Vec::new();
-
     match args.n {
         Some(n) => {
-            // Send fixed number of requests with rate limiting if specified
+            // Send fixed number of requests sequentially
             if let Some(base_rate) = args.r {
                 let current_adjustment = *dampener_adjustment.read().await;
                 let target_rate = if use_dampener {
@@ -234,41 +232,33 @@ async fn main() -> Result<()> {
                 };
 
                 for _ in 0..n {
-                    let client = client.clone();
-                    let url = payload_url.clone();
-                    let header = auth_header.clone();
-                    let completed = completed.clone();
-                    let errors = errors.clone();
-                    let latencies = latencies.clone();
-
-                    let handle = tokio::spawn(async move {
-                        send_request(client, url, header, completed, errors, latencies).await;
-                    });
-
-                    handles.push(handle);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let request_start = std::time::Instant::now();
+                    send_request(
+                        client.clone(),
+                        payload_url.clone(),
+                        auth_header.clone(),
+                        completed.clone(),
+                        errors.clone(),
+                        latencies.clone(),
+                    )
+                    .await;
+                    let request_duration = request_start.elapsed().as_millis() as u64;
+                    let adjusted_delay = delay_ms.saturating_sub(request_duration);
+                    tokio::time::sleep(Duration::from_millis(adjusted_delay)).await;
                 }
             } else {
-                // No rate limiting - send all at once
+                // No rate limiting - send as fast as possible
                 for _ in 0..n {
-                    let client = client.clone();
-                    let url = payload_url.clone();
-                    let header = auth_header.clone();
-                    let completed = completed.clone();
-                    let errors = errors.clone();
-                    let latencies = latencies.clone();
-
-                    let handle = tokio::spawn(async move {
-                        send_request(client, url, header, completed, errors, latencies).await;
-                    });
-
-                    handles.push(handle);
+                    send_request(
+                        client.clone(),
+                        payload_url.clone(),
+                        auth_header.clone(),
+                        completed.clone(),
+                        errors.clone(),
+                        latencies.clone(),
+                    )
+                    .await;
                 }
-            }
-
-            // Wait for all requests to complete
-            for handle in handles {
-                let _ = handle.await;
             }
         }
         None => {
@@ -306,39 +296,31 @@ async fn main() -> Result<()> {
                         100
                     };
 
-                    let client = client.clone();
-                    let url = payload_url.clone();
-                    let header = auth_header.clone();
-                    let completed = completed.clone();
-                    let errors = errors.clone();
-                    let latencies = latencies.clone();
-
-                    let handle = tokio::spawn(async move {
-                        send_request(client, url, header, completed, errors, latencies).await;
-                    });
-
-                    handles.push(handle);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let request_start = std::time::Instant::now();
+                    send_request(
+                        client.clone(),
+                        payload_url.clone(),
+                        auth_header.clone(),
+                        completed.clone(),
+                        errors.clone(),
+                        latencies.clone(),
+                    )
+                    .await;
+                    let request_duration = request_start.elapsed().as_millis() as u64;
+                    let adjusted_delay = delay_ms.saturating_sub(request_duration);
+                    tokio::time::sleep(Duration::from_millis(adjusted_delay)).await;
                 } else {
                     // No rate limit - send requests as fast as possible
-                    let client = client.clone();
-                    let url = payload_url.clone();
-                    let header = auth_header.clone();
-                    let completed = completed.clone();
-                    let errors = errors.clone();
-                    let latencies = latencies.clone();
-
-                    let handle = tokio::spawn(async move {
-                        send_request(client, url, header, completed, errors, latencies).await;
-                    });
-
-                    handles.push(handle);
+                    send_request(
+                        client.clone(),
+                        payload_url.clone(),
+                        auth_header.clone(),
+                        completed.clone(),
+                        errors.clone(),
+                        latencies.clone(),
+                    )
+                    .await;
                 }
-            }
-
-            // Wait for remaining requests to complete
-            for handle in handles {
-                let _ = handle.await;
             }
         }
     }
