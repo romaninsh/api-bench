@@ -38,6 +38,7 @@ struct Args {
 type TokenStore = Arc<RwLock<HashMap<String, bool>>>;
 type Counter = Arc<RwLock<u64>>;
 type AuthCounter = Arc<RwLock<u64>>;
+type RateLimitCounter = Arc<RwLock<u64>>;
 type ConcurrencyLimiter = Arc<Semaphore>;
 type RateLimiter = Arc<DashMap<String, Vec<Instant>>>;
 
@@ -48,6 +49,7 @@ async fn main() -> Result<()> {
     let tokens: TokenStore = Arc::new(RwLock::new(HashMap::new()));
     let counter: Counter = Arc::new(RwLock::new(0));
     let auth_counter: AuthCounter = Arc::new(RwLock::new(0));
+    let rate_limit_counter: RateLimitCounter = Arc::new(RwLock::new(0));
     let limiter: ConcurrencyLimiter = Arc::new(Semaphore::new(args.n));
     let rate_limiter: RateLimiter = Arc::new(DashMap::new());
     let start_time = Instant::now();
@@ -70,6 +72,7 @@ async fn main() -> Result<()> {
         .and(with_delay(delay))
         .and(with_limiter(limiter.clone()))
         .and(with_rate_limiter(rate_limiter.clone(), args.r))
+        .and(with_rate_limit_counter(rate_limit_counter.clone()))
         .and_then(handle_payload);
 
     let routes = health.or(auth).or(payload);
@@ -85,26 +88,39 @@ async fn main() -> Result<()> {
     // Start stats reporter
     let stats_counter = counter.clone();
     let stats_auth_counter = auth_counter.clone();
+    let stats_rate_limit_counter = rate_limit_counter.clone();
     tokio::spawn(async move {
         sleep(Duration::from_millis(100)).await; // Offset to avoid exact second boundaries
         let mut interval = interval(Duration::from_secs(1));
         let mut last_payload_count = 0;
         let mut last_auth_count = 0;
+        let mut last_rate_limit_count = 0;
 
         loop {
             interval.tick().await;
             let current_payload_count = *stats_counter.read().await;
             let current_auth_count = *stats_auth_counter.read().await;
+            let current_rate_limit_count = *stats_rate_limit_counter.read().await;
             let payload_requests_this_second = current_payload_count - last_payload_count;
             let auth_requests_this_second = current_auth_count - last_auth_count;
+            let rate_limit_responses_this_second = current_rate_limit_count - last_rate_limit_count;
 
-            if payload_requests_this_second > 0 || auth_requests_this_second > 0 {
+            if payload_requests_this_second > 0
+                || auth_requests_this_second > 0
+                || rate_limit_responses_this_second > 0
+            {
                 let elapsed = start_time.elapsed();
                 let duration_str = format_precise_duration(elapsed);
 
                 let mut message = format!("Served {} requests", payload_requests_this_second);
                 if auth_requests_this_second > 0 {
                     message.push_str(&format!(", {} auth tokens", auth_requests_this_second));
+                }
+                if rate_limit_responses_this_second > 0 {
+                    message.push_str(&format!(
+                        ", {} rate limited (429)",
+                        rate_limit_responses_this_second
+                    ));
                 }
                 message.push_str(" in last second");
 
@@ -113,6 +129,7 @@ async fn main() -> Result<()> {
 
             last_payload_count = current_payload_count;
             last_auth_count = current_auth_count;
+            last_rate_limit_count = current_rate_limit_count;
         }
     });
 
@@ -168,6 +185,12 @@ fn with_rate_limiter(
         .and(warp::any().map(move || rate_limit))
 }
 
+fn with_rate_limit_counter(
+    counter: RateLimitCounter,
+) -> impl Filter<Extract = (RateLimitCounter,), Error = std::convert::Infallible> + Clone {
+    warp::any().map(move || counter.clone())
+}
+
 fn with_auth_counter(
     auth_counter: AuthCounter,
 ) -> impl Filter<Extract = (AuthCounter,), Error = std::convert::Infallible> + Clone {
@@ -195,6 +218,7 @@ async fn handle_payload(
     limiter: ConcurrencyLimiter,
     rate_limiter: RateLimiter,
     rate_limit: u64,
+    rate_limit_counter: RateLimitCounter,
 ) -> Result<warp::reply::WithStatus<warp::reply::Json>, warp::Rejection> {
     let _permit = limiter.acquire().await.unwrap();
     let token = auth_header.strip_prefix("Bearer ").unwrap_or(&auth_header);
@@ -223,6 +247,10 @@ async fn handle_payload(
         .or_insert_with(|| vec![now]);
 
     if should_rate_limit {
+        let mut rate_limit_count = rate_limit_counter.write().await;
+        *rate_limit_count += 1;
+        drop(rate_limit_count);
+
         return Ok(warp::reply::with_status(
             warp::reply::json(&json!({"error": "Rate limit exceeded"})),
             warp::http::StatusCode::TOO_MANY_REQUESTS,

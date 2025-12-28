@@ -148,11 +148,17 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let mut interval = interval(Duration::from_secs(1));
         let mut last_count = 0;
+        let mut last_retry_count = 0;
 
         loop {
             interval.tick().await;
             let current_count = *stats_completed.read().await;
+            let current_retry_count = {
+                let state = stats_shared_state.read().await;
+                state.retry_429_count
+            };
             let rps = current_count - last_count;
+            let new_429s = current_retry_count - last_retry_count;
             let elapsed = Decimal::from_f64_retain(start_time.elapsed().as_secs_f64()).unwrap();
             let avg_rps = if elapsed > Decimal::ZERO {
                 Decimal::from(current_count) / elapsed
@@ -183,23 +189,33 @@ async fn main() -> Result<()> {
                 format!("{}{}", request_display, response_display)
             };
 
-            let dampener_display = if use_dampener {
+            let rate_display = {
                 let state = stats_shared_state.read().await;
-                let dampener_adjustment = state.dampener_adjustment;
-                format!(" | Dampener: {}", dampener_adjustment.round_dp(1))
+                let actual_rate = state.actual_rate;
+                if actual_rate > Decimal::ZERO {
+                    format!(" | Actual: {}", actual_rate.round_dp(1))
+                } else {
+                    String::new()
+                }
+            };
+
+            let retry_display = if new_429s > 0 {
+                format!(" | 429s: {}", new_429s)
             } else {
                 String::new()
             };
 
             println!(
-                "RPS: {} | Avg RPS: {} | Total: {}{}{}",
+                "RPS: {} | Avg RPS: {} | Total: {}{}{}{}",
                 rps,
                 avg_rps.round_dp(2),
                 current_count,
                 latency_display,
-                dampener_display
+                rate_display,
+                retry_display
             );
             last_count = current_count;
+            last_retry_count = current_retry_count;
         }
     });
 

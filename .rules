@@ -17,7 +17,9 @@ Completed:
 - test2.rs: HTTP client for benchmarking
   - checks /health, gets token from /auth, sends -n requests to /payload or runs continuously
   - outputs RPS stats every second, final average, error tracking with colors
-  - clap args: -n (requests, default 1000), --url (server URL), -t (timeout seconds, default 10), -r (expected rate limit decimal, default 10)
+  - clap args: -n (requests, default 1000), --url (server URL), -t (timeout seconds, default 10), -r (expected rate limit decimal, default 10), --no-dampener (disable adaptive rate)
+  - 429 error tracking with separate counter and yellow display
+  - dampener enabled by default when -r specified, applies adaptive rate based on actual vs target performance
 - test3.rs: Channel-based concurrent HTTP client with generic metadata
   - uses PayloadInfiniteTester to generate requests with round-robin auth tokens
   - uses BasicConcurrentRequestExecutor for concurrent request processing with exponential backoff
@@ -29,6 +31,7 @@ Architecture:
 - src/payload_infinite_tester.rs: Generic channel producer for HTTP requests
 - src/basic_concurrent_request_executor.rs: Generic request executor with rate limit retry logic
 - src/rate_limited_concurrent_request_executor.rs: Rate-limited executor with shared dampener state
+- src/dampener.rs: apply_rate() function for adaptive rate calculation based on target/actual rates and time since last error
 - Channel pipeline: PayloadInfiniteTester -> BasicConcurrentRequestExecutor -> test3 consumer
 - Channel pipeline: PayloadInfiniteTester -> RateLimitedConcurrentRequestExecutor -> test4 consumer
 - PayloadResponse<T> moved to lib.rs for shared use
@@ -95,4 +98,72 @@ Completed:
   - Private TimeSeries access through HistoryManager interface only
   - Sample threads use: history().spawner_hit() instead of direct series access
 
-Next: Connect TUI to actual benchmark engines, implement real-time stats collection
+- Payload Tester TUI Integration (main.rs + sample_data.rs):
+  - Replaced sample_data.rs mock threads with real PayloadInfiniteTester + RateLimitedConcurrentRequestExecutor
+  - Enter key reinitializes tester/executor with current UI parameters without affecting stats history
+  - Background async initialization prevents UI blocking during server connection/auth
+  - Real HTTP request processing: spawner_hit() for successful requests, retry_hit() for retries, error_hit() for failures
+  - Request/response latency tracking via PayloadResponse metadata timestamps
+  - Error logging integration: API connection failures, auth errors, HTTP status errors display in log panel
+  - Startup initialization: attempts connection on TUI start, graceful fallback if server unavailable
+  - Parameter changes via +/- keys cached until Enter applies them via reinitialize_payload_tester()
+
+- Graph Enhancement (src/ui/graph.rs):
+  - Bottom-right corner displays "1s:N" showing request count from 1 second ago
+  - Cyan color distinguishes from time axis labels
+  - Overlays time axis in last 6 characters of graph width
+  - Uses rps_data[len-2] to get 1-second-ago value, handles bounds safely
+  - Fixed Decimal formatting issue: use try_into().unwrap_or(0) for clean integer display
+
+- Rate Limiting Issue Analysis:
+  - Server (test1) default: 10 req/s per auth token = 30 req/s total (3 tokens)
+  - Spawner rate 25 req/s: under capacity, works fine
+  - Spawner rate 30 req/s: hits server limit, gets 429 responses
+  - Client exponential backoff on 429s drops effective rate to ~10 req/s
+  - Solution: increase server rate limit with `cargo run --example test1 -- -r 15` (45 req/s total)
+  - Added 429 response logging to distinguish rate limit errors from other HTTP errors
+
+- Spawner Precision Fix (src/payload_infinite_tester.rs):
+  - Fixed spawner rate calculation precision loss at high rates (30 req/s)
+  - Before: 1000ms / 30 = 33.333ms → truncated to 33ms → timing drift
+  - After: 1,000,000μs / 30 = 33,333μs → microsecond precision
+  - Added ToPrimitive trait import for Decimal.to_f64() conversion
+  - 30 req/s spawner now achieves ~28 req/s instead of ~10 req/s
+
+- Stats Color Coding (main.rs render_stats):
+  - Request latency turns red if 1m value exceeds 1000ms (ignores avg)
+  - Response latency turns red if 1m value exceeds 500ms (ignores avg)
+  - Uses Span::styled() with Color::Red/White for conditional formatting
+  - Visual warning for current performance degradation, not historical average
+
+- Test1 429 Response Tracking (examples/test1.rs):
+  - Added RateLimitCounter type and rate_limit_counter Arc<RwLock<u64>>
+  - Increments counter when returning TOO_MANY_REQUESTS (429) status
+  - Added with_rate_limit_counter() filter helper function
+  - Stats reporter includes "X rate limited (429)" in output messages
+  - Shows per-second 429 count alongside payload requests and auth tokens
+  - Helps diagnose when clients exceed server-side rate limits
+
+- Dampener Stats Display (main.rs + sample_data.rs):
+  - Added dampener_value Arc<Mutex<Decimal>> to AppStats structure
+  - Background task updates dampener value every 500ms via get_dampener_value()
+  - New get_dampener_value() async function in sample_data.rs accesses executor state
+  - Stats panel shows "Dampener: X.X" line displaying current adjustment value
+  - Real-time visibility into rate limiter dampener adjustments
+
+- UI Redraw Fix (main.rs):
+  - Added terminal.draw() after key event handling
+  - UI now updates immediately on parameter changes, not just stats changes
+  - Maintains 60 FPS polling with instant visual feedback
+
+- Rate Limiter Toggle (main.rs + sample_data.rs):
+  - Added use_rate_limiter bool parameter to AppState (6th parameter)
+  - UI shows "Rate Limiter: Enabled/Disabled" with proper color coding
+  - Rate Limit/Dampener parameters show "N/A" when rate limiter disabled
+  - ExecutorType enum in sample_data.rs handles BasicConcurrentRequestExecutor vs RateLimitedConcurrentRequestExecutor
+  - Space/arrow keys toggle rate limiter on parameter 5
+  - get_dampener_value() returns 1.0 for BasicConcurrentRequestExecutor
+  - Stats display shows "N/A (no rate limiter)" for dampener when disabled
+  - Help text updated to explain rate limiter toggle functionality
+
+Next: Test full integration, handle edge cases, optimize performance

@@ -1,4 +1,5 @@
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -33,14 +34,12 @@ where
 
             match spawner_rate {
                 Some(rate) => {
-                    // Rate-limited spawning
-                    let delay_ms = if rate > Decimal::ZERO {
-                        (Decimal::from(1000) / rate)
-                            .to_string()
-                            .parse::<u64>()
-                            .unwrap_or(100)
+                    // Rate-limited spawning with precise timing
+                    let delay_micros = if rate > Decimal::ZERO {
+                        let delay_f64 = 1_000_000.0 / rate.to_f64().unwrap_or(1.0);
+                        delay_f64 as u64
                     } else {
-                        100
+                        100_000
                     };
 
                     loop {
@@ -61,7 +60,7 @@ where
                         }
 
                         token_index += 1;
-                        sleep(Duration::from_millis(delay_ms)).await;
+                        sleep(Duration::from_micros(delay_micros)).await;
                     }
                 }
                 None => {

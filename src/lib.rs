@@ -1,6 +1,7 @@
 use crate::payload_infinite_tester::PayloadRequest;
 
 pub mod basic_concurrent_request_executor;
+pub mod dampener;
 pub mod payload_infinite_tester;
 pub mod rate_limited_concurrent_request_executor;
 pub mod ui;

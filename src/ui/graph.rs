@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use rust_decimal::Decimal;
+use std::convert::TryInto;
 
 pub struct HistogramRenderer;
 
@@ -26,6 +27,13 @@ impl HistogramRenderer {
         let rps_data = hist.get_rps_data(graph_width);
         let retry_data = hist.get_retry_data(graph_width);
         let error_data = hist.get_error_data(graph_width);
+
+        // Get 1-second-ago request count for bottom-right display
+        let one_sec_ago_requests = if rps_data.len() >= 2 {
+            rps_data[rps_data.len() - 2].unwrap_or(Decimal::ZERO)
+        } else {
+            Decimal::ZERO
+        };
 
         // Get 1-minute totals for title
         let requests_total = hist.get_requests_total();
@@ -202,6 +210,22 @@ impl HistogramRenderer {
             } else {
                 time_axis.push(Span::styled(label, Style::default().fg(Color::Gray)));
             }
+        }
+
+        // Add 1-second-ago count in bottom-right corner by overwriting last few positions
+        if one_sec_ago_requests > Decimal::ZERO && graph_width >= 6 {
+            let formatted_value: u32 = one_sec_ago_requests.try_into().unwrap_or(0);
+            let one_sec_display = format!("1s:{}", formatted_value);
+            let start_pos = graph_width - one_sec_display.len() + 1; // +1 to account for Y-axis spacing
+
+            // Remove the last few spans to make room
+            time_axis.truncate(start_pos + 1);
+
+            // Add the 1-second-ago display with proper integer formatting
+            time_axis.push(Span::styled(
+                one_sec_display,
+                Style::default().fg(Color::Cyan),
+            ));
         }
 
         let mut lines: Vec<Line> = spans

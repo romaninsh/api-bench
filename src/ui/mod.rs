@@ -10,4 +10,6 @@ pub use history_manager::{HistoryManager, history, set_global_history_manager};
 pub use log::{
     LogBuffer, LogEntry, LogLevel, log_error, log_info, log_warning, set_global_log_buffer,
 };
-pub use sample_data::spawn_sample_data_threads;
+pub use sample_data::{
+    get_dampener_value, reinitialize_payload_tester, spawn_payload_tester_threads,
+};

@@ -1,14 +1,23 @@
 use anyhow::Result;
+use api_bench::dampener::apply_rate;
 use clap::Parser;
 use colored::*;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use tokio::time::{interval, sleep};
+use tokio::time::interval;
+
+#[derive(Debug)]
+enum RequestResult {
+    Success,
+    Retry429,
+    Failed { error_key: String },
+}
 
 #[derive(Parser)]
 #[command(about = "API benchmark client")]
@@ -33,6 +42,8 @@ struct Args {
         help = "Expected server rate limit (requests per second per token)"
     )]
     r: Option<Decimal>,
+    #[arg(long, help = "Disable dampener (retry instantly on errors)")]
+    no_dampener: bool,
 }
 
 #[tokio::main]
@@ -63,7 +74,7 @@ async fn main() -> Result<()> {
     println!("Got auth token: {}", &token[..8]);
 
     // Rate dampener setup
-    let use_dampener = args.r.is_some();
+    let use_dampener = args.r.is_some() && !args.no_dampener;
 
     match (args.n, &args.r) {
         (Some(n), Some(r)) => match args.t {
@@ -123,23 +134,32 @@ async fn main() -> Result<()> {
     // Setup counters
     let completed = Arc::new(RwLock::new(0usize));
     let errors = Arc::new(RwLock::new(HashMap::<String, usize>::new()));
+    let rate_limited_429 = Arc::new(RwLock::new(0usize));
     let latencies = Arc::new(RwLock::new(Vec::<u128>::new()));
     let start_time = Instant::now();
-    let dampener_adjustment = Arc::new(RwLock::new(Decimal::ZERO));
+    let last_429_time = Arc::new(RwLock::new(None::<Instant>));
+    let actual_rate = Arc::new(RwLock::new(Decimal::ZERO));
+    let desired_rate = Arc::new(RwLock::new(args.r.unwrap_or(Decimal::ZERO)));
 
     // Start stats reporter with dampener tracking
     let stats_completed = completed.clone();
-    let stats_dampener = dampener_adjustment.clone();
+    let stats_rate_limited = rate_limited_429.clone();
     let stats_latencies = latencies.clone();
+    let stats_last_429_time = last_429_time.clone();
+    let stats_actual_rate = actual_rate.clone();
+    let stats_desired_rate = desired_rate.clone();
     let base_rate = args.r;
     tokio::spawn(async move {
         let mut interval = interval(Duration::from_secs(1));
         let mut last_count = 0;
+        let mut last_429_count = 0;
 
         loop {
             interval.tick().await;
             let current_count = *stats_completed.read().await;
+            let current_429_count = *stats_rate_limited.read().await;
             let rps = current_count - last_count;
+            let new_429s = current_429_count - last_429_count;
             let elapsed = Decimal::from_f64_retain(start_time.elapsed().as_secs_f64()).unwrap();
             let avg_rps = if elapsed > Decimal::ZERO {
                 Decimal::from(current_count) / elapsed
@@ -150,18 +170,34 @@ async fn main() -> Result<()> {
             // Update dampener if enabled
             if use_dampener && elapsed >= Decimal::ONE {
                 if let Some(expected_rate) = base_rate {
-                    let total_expected = expected_rate * elapsed;
-                    let actual_total = Decimal::from(current_count);
-                    let new_adjustment = actual_total - total_expected;
-                    *stats_dampener.write().await = new_adjustment;
+                    let actual_rate = avg_rps;
+                    let seconds_since_error =
+                        if let Some(last_time) = *stats_last_429_time.read().await {
+                            Decimal::from_f64_retain(last_time.elapsed().as_secs_f64())
+                                .unwrap_or(Decimal::ZERO)
+                        } else {
+                            Decimal::from(1000) // No error yet, use high value
+                        };
+                    let adjusted_rate = apply_rate(expected_rate, actual_rate, seconds_since_error);
+                    *stats_desired_rate.write().await = adjusted_rate;
                 }
             }
 
             let dampener_display = if use_dampener {
-                let current_adjustment = *stats_dampener.read().await;
-                format!(" | Dampener: {}", current_adjustment.round_dp(1))
+                let actual = *stats_actual_rate.read().await;
+                let desired = *stats_desired_rate.read().await;
+                format!(
+                    " | Actual: {} | Desired: {}",
+                    actual.round_dp(1),
+                    desired.round_dp(1)
+                )
             } else {
-                String::new()
+                let actual = *stats_actual_rate.read().await;
+                if actual > Decimal::ZERO {
+                    format!(" | Actual: {}", actual.round_dp(1))
+                } else {
+                    String::new()
+                }
             };
 
             let latency_display = {
@@ -174,153 +210,131 @@ async fn main() -> Result<()> {
                 }
             };
 
+            let rate_limit_display = if new_429s > 0 {
+                format!(" | 429s: {}", new_429s).bright_yellow().to_string()
+            } else {
+                String::new()
+            };
+
             println!(
-                "RPS: {} | Avg RPS: {} | Total: {}{}{}",
+                "RPS: {} | Avg RPS: {} | Total: {}{}{}{}",
                 rps,
                 avg_rps.round_dp(2),
                 current_count,
                 latency_display,
-                dampener_display
+                dampener_display,
+                rate_limit_display
             );
             last_count = current_count;
+            last_429_count = current_429_count;
         }
     });
-
-    // Setup timeout if specified
-    if let Some(timeout_secs) = args.t {
-        let timeout_completed = completed.clone();
-        tokio::spawn(async move {
-            let timeout_ms = (timeout_secs * Decimal::from(1000))
-                .to_string()
-                .parse::<u64>()
-                .unwrap_or(0);
-            sleep(Duration::from_millis(timeout_ms)).await;
-            let final_count = *timeout_completed.read().await;
-            let total_time = Decimal::from_f64_retain(start_time.elapsed().as_secs_f64()).unwrap();
-            println!(
-                "Timeout reached! Completed {} requests in {}s | Final avg RPS: {}",
-                final_count,
-                total_time.round_dp(2),
-                (Decimal::from(final_count) / total_time).round_dp(2)
-            );
-            std::process::exit(0);
-        });
-    }
 
     // Send requests
     let payload_url = format!("{}/payload", args.url);
     let auth_header = format!("Bearer {}", token);
 
-    match args.n {
-        Some(n) => {
-            // Send fixed number of requests sequentially
-            if let Some(base_rate) = args.r {
-                let current_adjustment = *dampener_adjustment.read().await;
-                let target_rate = if use_dampener {
-                    base_rate + current_adjustment
-                } else {
-                    base_rate
-                };
-
-                let delay_ms = if target_rate > Decimal::ZERO {
-                    (Decimal::from(1000) / target_rate)
+    // Setup end conditions
+    let end_time = if let Some(timeout) = args.t {
+        Some(
+            start_time
+                + std::time::Duration::from_millis(
+                    (timeout * Decimal::from(1000))
                         .to_string()
                         .parse::<u64>()
-                        .unwrap_or(100)
-                } else {
-                    100
-                };
+                        .unwrap_or(0),
+                ),
+        )
+    } else {
+        None
+    };
 
-                for _ in 0..n {
-                    let request_start = std::time::Instant::now();
-                    send_request(
-                        client.clone(),
-                        payload_url.clone(),
-                        auth_header.clone(),
-                        completed.clone(),
-                        errors.clone(),
-                        latencies.clone(),
-                    )
-                    .await;
-                    let request_duration = request_start.elapsed().as_millis() as u64;
-                    let adjusted_delay = delay_ms.saturating_sub(request_duration);
-                    tokio::time::sleep(Duration::from_millis(adjusted_delay)).await;
-                }
-            } else {
-                // No rate limiting - send as fast as possible
-                for _ in 0..n {
-                    send_request(
-                        client.clone(),
-                        payload_url.clone(),
-                        auth_header.clone(),
-                        completed.clone(),
-                        errors.clone(),
-                        latencies.clone(),
-                    )
-                    .await;
+    // Rate limiting setup
+    let loop_start_time = std::time::Instant::now();
+    let mut request_count = 0usize;
+    let mut before_request = loop_start_time;
+
+    loop {
+        // Check exit conditions
+        if let Some(n) = args.n {
+            if request_count >= n {
+                break;
+            }
+        }
+        if let Some(end) = end_time {
+            if std::time::Instant::now() >= end {
+                break;
+            }
+        }
+
+        // Send request
+        let result =
+            send_request_raw(client.clone(), payload_url.clone(), auth_header.clone()).await;
+
+        // Handle response
+        match result {
+            RequestResult::Success => {
+                request_count += 1;
+                let mut count = completed.write().await;
+                *count += 1;
+                drop(count);
+
+                let latency_ms = before_request.elapsed().as_millis();
+                let mut latency_vec = latencies.write().await;
+                latency_vec.push(latency_ms);
+            }
+            RequestResult::Retry429 => {
+                // Count for timing but not completion
+                request_count += 1;
+                *last_429_time.write().await = Some(before_request);
+                let mut count_429 = rate_limited_429.write().await;
+                *count_429 += 1;
+            }
+            RequestResult::Failed { error_key } => {
+                // Failed requests counted in error counters, not request_count
+                request_count += 1;
+
+                let mut error_counts = errors.write().await;
+                let count = error_counts.entry(error_key.clone()).or_insert(0);
+                *count += 1;
+
+                if *count == 1 {
+                    println!("{}", error_key.bright_red());
+                } else if *count == 10 {
+                    println!("{} (10 times)", error_key.bright_red());
                 }
             }
         }
-        None => {
-            // Send requests continuously with adaptive rate
-            let end_time = if let Some(timeout) = args.t {
-                Some(
-                    start_time
-                        + std::time::Duration::from_millis(
-                            (timeout * Decimal::from(1000))
-                                .to_string()
-                                .parse::<u64>()
-                                .unwrap_or(0),
-                        ),
-                )
-            } else {
-                None
-            };
 
-            while end_time.map_or(true, |end| std::time::Instant::now() < end) {
-                let current_adjustment = *dampener_adjustment.read().await;
+        // Apply rate limiting if configured
+        if args.r.is_some() {
+            // Update actual rate for stats
+            let completed_count = *completed.read().await;
+            let elapsed = loop_start_time.elapsed().as_secs_f64();
 
-                if let Some(base_rate) = args.r {
-                    let target_rate = if use_dampener {
-                        base_rate + current_adjustment
-                    } else {
-                        base_rate
-                    };
+            if elapsed >= 0.1 && completed_count > 0 {
+                let calculated_actual_rate = Decimal::from(completed_count)
+                    / Decimal::from_f64_retain(elapsed).unwrap_or(Decimal::ONE);
+                *actual_rate.write().await = calculated_actual_rate;
+            }
 
-                    let delay_ms = if target_rate > Decimal::ZERO {
-                        (Decimal::from(1000) / target_rate)
-                            .to_string()
-                            .parse::<u64>()
-                            .unwrap_or(100)
-                    } else {
-                        100
-                    };
+            // Get current desired rate (set by dampener in stats loop)
+            let calculated_desired_rate = *desired_rate.read().await;
 
-                    let request_start = std::time::Instant::now();
-                    send_request(
-                        client.clone(),
-                        payload_url.clone(),
-                        auth_header.clone(),
-                        completed.clone(),
-                        errors.clone(),
-                        latencies.clone(),
-                    )
-                    .await;
-                    let request_duration = request_start.elapsed().as_millis() as u64;
-                    let adjusted_delay = delay_ms.saturating_sub(request_duration);
-                    tokio::time::sleep(Duration::from_millis(adjusted_delay)).await;
+            if calculated_desired_rate > Decimal::ZERO {
+                let us_per_request = Decimal::from(1_000_000) / calculated_desired_rate;
+                if let Some(us) = us_per_request.to_u64() {
+                    let next_request_time = before_request + Duration::from_micros(us);
+                    let now = std::time::Instant::now();
+                    if next_request_time > now {
+                        tokio::time::sleep(next_request_time - now).await;
+                    }
+                    before_request = next_request_time;
                 } else {
-                    // No rate limit - send requests as fast as possible
-                    send_request(
-                        client.clone(),
-                        payload_url.clone(),
-                        auth_header.clone(),
-                        completed.clone(),
-                        errors.clone(),
-                        latencies.clone(),
-                    )
-                    .await;
+                    before_request = std::time::Instant::now();
                 }
+            } else {
+                before_request = std::time::Instant::now();
             }
         }
     }
@@ -354,15 +368,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn send_request(
-    client: reqwest::Client,
-    url: String,
-    header: String,
-    completed: Arc<RwLock<usize>>,
-    errors: Arc<RwLock<HashMap<String, usize>>>,
-    latencies: Arc<RwLock<Vec<u128>>>,
-) {
-    let request_start = Instant::now();
+async fn send_request_raw(client: reqwest::Client, url: String, header: String) -> RequestResult {
     match client
         .get(&url)
         .header("Authorization", &header)
@@ -370,42 +376,21 @@ async fn send_request(
         .await
     {
         Ok(response) => {
-            let latency = request_start.elapsed().as_millis();
-            if response.status().is_success() {
-                let mut count = completed.write().await;
-                *count += 1;
-                drop(count);
+            let status_code = response.status().as_u16();
 
-                let mut latency_vec = latencies.write().await;
-                latency_vec.push(latency);
+            if response.status().is_success() {
+                RequestResult::Success
+            } else if status_code == 429 {
+                RequestResult::Retry429
             } else {
-                let status_code = response.status().as_u16();
                 let error_text = response.text().await.unwrap_or_default();
                 let error_key = format!("{}: {}", status_code, error_text);
-
-                let mut error_counts = errors.write().await;
-                let count = error_counts.entry(error_key.clone()).or_insert(0);
-                *count += 1;
-
-                if *count == 1 {
-                    println!("{}", error_key.bright_red());
-                } else if *count == 10 {
-                    println!("{} (10 times)", error_key.bright_red());
-                }
+                RequestResult::Failed { error_key }
             }
         }
         Err(e) => {
             let error_key = format!("Network error: {}", e);
-
-            let mut error_counts = errors.write().await;
-            let count = error_counts.entry(error_key.clone()).or_insert(0);
-            *count += 1;
-
-            if *count == 1 {
-                println!("{}", error_key.bright_red());
-            } else if *count == 10 {
-                println!("{} (10 times)", error_key.bright_red());
-            }
+            RequestResult::Failed { error_key }
         }
     }
 }

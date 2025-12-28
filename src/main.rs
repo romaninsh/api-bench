@@ -1,7 +1,8 @@
 use anyhow::Result;
 use api_bench::ui::{
-    HistogramRenderer, HistoryManager, LogBuffer, history, log_info, set_global_history_manager,
-    set_global_log_buffer, spawn_sample_data_threads,
+    HistogramRenderer, HistoryManager, LogBuffer, get_dampener_value, history, log_info,
+    reinitialize_payload_tester, set_global_history_manager, set_global_log_buffer,
+    spawn_payload_tester_threads,
 };
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
@@ -31,6 +32,7 @@ struct AppState {
     concurrency: usize,
     rate_limit: Decimal,
     use_dampener: bool,
+    use_rate_limiter: bool,
 
     // UI state
     selected_param: usize,
@@ -49,12 +51,14 @@ struct AppState {
 #[derive(Debug)]
 struct AppStats {
     changed: Arc<Mutex<bool>>,
+    dampener_value: Arc<Mutex<Decimal>>,
 }
 
 impl Default for AppStats {
     fn default() -> Self {
         Self {
             changed: Arc::new(Mutex::new(false)),
+            dampener_value: Arc::new(Mutex::new(Decimal::ZERO)),
         }
     }
 }
@@ -69,20 +73,31 @@ impl Default for AppState {
         set_global_history_manager(Arc::clone(&history));
         set_global_log_buffer(Arc::clone(&logs));
 
-        spawn_sample_data_threads(Arc::clone(&changed));
+        spawn_payload_tester_threads(Arc::clone(&changed));
 
         let mut stats = AppStats::default();
         stats.changed = changed;
 
+        // Start dampener value updater
+        let dampener_arc = stats.dampener_value.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                let dampener_val = get_dampener_value().await;
+                *dampener_arc.lock().unwrap() = dampener_val;
+            }
+        });
+
         // Add initial log entry
         log_info("API Bench TUI started");
 
-        Self {
+        let app_state = Self {
             spawner_rate: Decimal::from(25),
             auth_tokens: 3,
             concurrency: 5,
             rate_limit: Decimal::from(10),
             use_dampener: true,
+            use_rate_limiter: true,
             selected_param: 0,
             running: false,
             show_help: false,
@@ -92,11 +107,43 @@ impl Default for AppState {
             log_scroll_offset: 0,
             logs,
             stats,
-        }
+        };
+
+        // Initialize payload tester on startup
+        let auth_tokens = app_state.auth_tokens;
+        let concurrency = app_state.concurrency;
+        let rate_limit = app_state.rate_limit;
+        let spawner_rate = app_state.spawner_rate;
+        let use_dampener = app_state.use_dampener;
+        let use_rate_limiter = app_state.use_rate_limiter;
+
+        tokio::spawn(async move {
+            log_info("Initializing payload tester on startup...");
+            match reinitialize_payload_tester(
+                auth_tokens,
+                concurrency,
+                rate_limit,
+                spawner_rate,
+                use_dampener,
+                use_rate_limiter,
+            )
+            .await
+            {
+                Ok(()) => {
+                    log_info("Payload tester initialized successfully");
+                }
+                Err(e) => {
+                    log_info(format!("Initial payload tester failed: {}", e));
+                }
+            }
+        });
+
+        app_state
     }
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -106,7 +153,7 @@ fn main() -> Result<()> {
 
     // Create app and run
     let app = AppState::default();
-    let res = run_app(&mut terminal, app);
+    let res = run_app(&mut terminal, app).await;
 
     // Restore terminal
     disable_raw_mode()?;
@@ -124,7 +171,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<()> {
+async fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<()> {
     // Draw initial UI
     terminal.draw(|f| ui(f, &app))?;
 
@@ -167,7 +214,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<
                     KeyCode::Down | KeyCode::Char('j') => {
                         if app.show_help {
                             app.help_scroll_line += 1;
-                        } else if app.selected_param < 4 {
+                        } else if app.selected_param < 5 {
                             app.selected_param += 1;
                         }
                     }
@@ -182,6 +229,8 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<
                             app.help_scroll_offset += 1;
                         } else if app.selected_param == 4 {
                             app.use_dampener = true;
+                        } else if app.selected_param == 5 {
+                            app.use_rate_limiter = true;
                         } else {
                             adjust_parameter(&mut app, true);
                         }
@@ -193,6 +242,8 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<
                             }
                         } else if app.selected_param == 4 {
                             app.use_dampener = false;
+                        } else if app.selected_param == 5 {
+                            app.use_rate_limiter = false;
                         } else {
                             adjust_parameter(&mut app, false);
                         }
@@ -200,12 +251,43 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<
                     KeyCode::Enter => {
                         // Apply changes (restart request flow)
                         app.running = false;
-                        log_info("Parameters applied, benchmark restarted");
+                        log_info("Applying parameters, reinitializing benchmark...");
+
+                        // Spawn initialization as background task to avoid blocking UI
+                        let auth_tokens = app.auth_tokens;
+                        let concurrency = app.concurrency;
+                        let rate_limit = app.rate_limit;
+                        let spawner_rate = app.spawner_rate;
+                        let use_dampener = app.use_dampener;
+                        let use_rate_limiter = app.use_rate_limiter;
+
+                        tokio::spawn(async move {
+                            match reinitialize_payload_tester(
+                                auth_tokens,
+                                concurrency,
+                                rate_limit,
+                                spawner_rate,
+                                use_dampener,
+                                use_rate_limiter,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    log_info("Benchmark reinitialized successfully");
+                                }
+                                Err(e) => {
+                                    log_info(format!("Failed to reinitialize: {}", e));
+                                }
+                            }
+                        });
+
                         app.running = true;
                     }
                     KeyCode::Char(' ') => {
                         if app.selected_param == 4 {
                             app.use_dampener = !app.use_dampener;
+                        } else if app.selected_param == 5 {
+                            app.use_rate_limiter = !app.use_rate_limiter;
                         }
                     }
                     KeyCode::Char('r') => {
@@ -229,6 +311,9 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: AppState) -> Result<
                     }
                     _ => {}
                 }
+
+                // Redraw after handling any key event
+                terminal.draw(|f| ui(f, &app))?;
             }
         } else {
             // No events, check for changes again
@@ -265,10 +350,12 @@ fn adjust_parameter(app: &mut AppState, increase: bool) {
             }
         }
         3 => {
-            // Rate limit
-            let new_rate = app.rate_limit + Decimal::from(delta);
-            if new_rate >= Decimal::ONE {
-                app.rate_limit = new_rate;
+            // Rate limit (only if rate limiter enabled)
+            if app.use_rate_limiter {
+                let new_rate = app.rate_limit + Decimal::from(delta);
+                if new_rate >= Decimal::ONE {
+                    app.rate_limit = new_rate;
+                }
             }
         }
         _ => {}
@@ -376,29 +463,60 @@ fn render_parameters(f: &mut Frame, area: Rect, app: &AppState) {
         ListItem::new(Line::from(vec![
             Span::raw("  Rate Limit:      "),
             Span::styled(
-                format!("{} req/s", app.rate_limit),
+                if app.use_rate_limiter {
+                    format!("{} req/s", app.rate_limit)
+                } else {
+                    "N/A (disabled)".to_string()
+                },
                 if app.selected_param == 3 {
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD)
-                } else {
+                } else if app.use_rate_limiter {
                     Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Gray)
                 },
             ),
         ])),
         ListItem::new(Line::from(vec![
             Span::raw("  Use Dampener:    "),
             Span::styled(
-                if app.use_dampener {
-                    "Enabled"
+                if app.use_rate_limiter {
+                    if app.use_dampener {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
                 } else {
-                    "Disabled"
+                    "N/A (no rate limiter)"
                 },
                 if app.selected_param == 4 {
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD)
-                } else if app.use_dampener {
+                } else if app.use_rate_limiter && app.use_dampener {
+                    Style::default().fg(Color::Green)
+                } else if app.use_rate_limiter {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().fg(Color::Gray)
+                },
+            ),
+        ])),
+        ListItem::new(Line::from(vec![
+            Span::raw("  Rate Limiter:    "),
+            Span::styled(
+                if app.use_rate_limiter {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                },
+                if app.selected_param == 5 {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else if app.use_rate_limiter {
                     Style::default().fg(Color::Green)
                 } else {
                     Style::default().fg(Color::Red)
@@ -411,7 +529,7 @@ fn render_parameters(f: &mut Frame, area: Rect, app: &AppState) {
     f.render_widget(list, area);
 
     // Selection indicator
-    if app.selected_param < 5 {
+    if app.selected_param < 6 {
         let indicator_y = area.y + 1 + app.selected_param as u16;
         let indicator = Paragraph::new(">").style(
             Style::default()
@@ -478,6 +596,22 @@ fn render_stats(f: &mut Frame, area: Rect, app: &AppState) {
 
     drop(hist);
 
+    // Color coding for latencies
+    let req_lat_1m_f64 = req_lat_1m.to_string().parse::<f64>().unwrap_or(0.0);
+    let resp_lat_1m_f64 = resp_lat_1m.to_string().parse::<f64>().unwrap_or(0.0);
+
+    let req_lat_color = if req_lat_1m_f64 > 1000.0 {
+        Color::Red
+    } else {
+        Color::White
+    };
+
+    let resp_lat_color = if resp_lat_1m_f64 > 500.0 {
+        Color::Red
+    } else {
+        Color::White
+    };
+
     let stats_text = Text::from(vec![
         Line::from(format!(
             "Spawner rate:     {:.1} / {:.1}",
@@ -493,14 +627,20 @@ fn render_stats(f: &mut Frame, area: Rect, app: &AppState) {
             spawner_1m.to_string().parse::<f64>().unwrap_or(0.0) / threads.max(1.0),
             spawner_avg.to_string().parse::<f64>().unwrap_or(0.0) / threads.max(1.0)
         )),
-        Line::from(format!(
-            "Request latency:  {:.0}ms / {:.0}ms",
-            req_lat_1m, req_lat_avg
-        )),
-        Line::from(format!(
-            "Response latency: {:.0}ms / {:.0}ms",
-            resp_lat_1m, resp_lat_avg
-        )),
+        Line::from(vec![Span::styled(
+            format!(
+                "Request latency:  {:.0}ms / {:.0}ms",
+                req_lat_1m, req_lat_avg
+            ),
+            Style::default().fg(req_lat_color),
+        )]),
+        Line::from(vec![Span::styled(
+            format!(
+                "Response latency: {:.0}ms / {:.0}ms",
+                resp_lat_1m, resp_lat_avg
+            ),
+            Style::default().fg(resp_lat_color),
+        )]),
         Line::from(format!(
             "Retry rate:       {:.1} / {:.1}",
             retry_1m, retry_avg
@@ -512,6 +652,14 @@ fn render_stats(f: &mut Frame, area: Rect, app: &AppState) {
         Line::from(format!(
             "Response rate:    {:.1} / {:.1}",
             spawner_1m, spawner_avg
+        )),
+        Line::from(format!(
+            "Dampener:         {}",
+            if app.use_rate_limiter {
+                format!("{:.1}", *app.stats.dampener_value.lock().unwrap())
+            } else {
+                "N/A (no rate limiter)".to_string()
+            }
         )),
     ]);
 
@@ -529,8 +677,8 @@ fn render_help(f: &mut Frame, area: Rect, app: &AppState) {
         "Controls:",
         "  ↑↓/jk     Navigate parameters",
         "  +/-       Increase/decrease values",
-        "  ←→/hl     Adjust values/toggle dampener (or scroll help)",
-        "  Space     Toggle dampener",
+        "  ←→/hl     Adjust values/toggle dampener/rate limiter (or scroll help)",
+        "  Space     Toggle dampener/rate limiter",
         "  Enter     Apply changes",
         "  r         Start/stop benchmark",
         "  p         Pause/resume spawner",
@@ -543,6 +691,7 @@ fn render_help(f: &mut Frame, area: Rect, app: &AppState) {
         "  Concurrency: Number of worker threads",
         "  Rate Limit: Maximum requests per second",
         "  Dampener: Adaptive rate adjustment",
+        "  Rate Limiter: Enable/disable rate limiting (uses BasicConcurrentRequestExecutor when off)",
         "",
         "Stats:",
         "  1m/avg format shows 1-minute average / global average",
