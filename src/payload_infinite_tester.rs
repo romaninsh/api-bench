@@ -1,3 +1,5 @@
+use bytes::Bytes;
+use http::{Method, Request, Uri};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::time::Duration;
@@ -5,14 +7,12 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 pub struct PayloadInfiniteTester<T> {
-    pub receiver: mpsc::Receiver<PayloadRequest<T>>,
+    pub receiver: mpsc::Receiver<RequestMessage<T>>,
 }
 
 #[derive(Debug)]
-pub struct PayloadRequest<T> {
-    pub auth_token: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
+pub struct RequestMessage<T> {
+    pub request: Request<Bytes>,
     pub metadata: T,
 }
 
@@ -48,14 +48,18 @@ where
 
                         let metadata = metadata_template.clone();
 
-                        let request = PayloadRequest {
-                            auth_token: auth_token.clone(),
-                            url: format!("{}/payload", url),
-                            headers: vec![("Authorization".to_string(), auth_header)],
-                            metadata,
-                        };
+                        // Create http::Request
+                        let uri = format!("{}/payload", url).parse::<Uri>().unwrap();
+                        let request = Request::builder()
+                            .method(Method::GET)
+                            .uri(uri)
+                            .header("Authorization", auth_header)
+                            .body(Bytes::new())
+                            .unwrap();
 
-                        if sender.send(request).await.is_err() {
+                        let payload_request = RequestMessage { request, metadata };
+
+                        if sender.send(payload_request).await.is_err() {
                             break; // Receiver dropped
                         }
 
@@ -71,14 +75,18 @@ where
 
                         let metadata = metadata_template.clone();
 
-                        let request = PayloadRequest {
-                            auth_token: auth_token.clone(),
-                            url: format!("{}/payload", url),
-                            headers: vec![("Authorization".to_string(), auth_header)],
-                            metadata,
-                        };
+                        // Create http::Request
+                        let uri = format!("{}/payload", url).parse::<Uri>().unwrap();
+                        let request = Request::builder()
+                            .method(Method::GET)
+                            .uri(uri)
+                            .header("Authorization", auth_header)
+                            .body(Bytes::new())
+                            .unwrap();
 
-                        if sender.send(request).await.is_err() {
+                        let payload_request = RequestMessage { request, metadata };
+
+                        if sender.send(payload_request).await.is_err() {
                             break; // Receiver dropped
                         }
 

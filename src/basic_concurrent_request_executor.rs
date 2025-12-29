@@ -1,12 +1,12 @@
-use crate::PayloadResponse;
-use crate::payload_infinite_tester::PayloadRequest;
+use crate::ResponseMessage;
+use crate::payload_infinite_tester::RequestMessage;
 use reqwest::Client;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 
 pub struct BasicConcurrentRequestExecutor<T> {
-    pub receiver: mpsc::Receiver<PayloadResponse<T>>,
+    pub receiver: mpsc::Receiver<ResponseMessage<T>>,
     pub handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -14,7 +14,7 @@ impl<T> BasicConcurrentRequestExecutor<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    pub fn new(concurrency: usize, request_receiver: mpsc::Receiver<PayloadRequest<T>>) -> Self {
+    pub fn new(concurrency: usize, request_receiver: mpsc::Receiver<RequestMessage<T>>) -> Self {
         let (response_sender, response_receiver) = mpsc::channel(100);
         let mut handles = Vec::new();
 
@@ -38,10 +38,22 @@ where
 
                     let mut retries = 0;
                     let result = loop {
-                        let mut req_builder = client.get(&request.url);
+                        // Convert http::Request to reqwest::Request
+                        let method = request.request.method().as_str();
+                        let uri = request.request.uri().to_string();
+                        let headers = request.request.headers();
+                        let body = request.request.body();
 
-                        for (key, value) in &request.headers {
-                            req_builder = req_builder.header(key, value);
+                        let mut req_builder = client
+                            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), uri);
+
+                        for (name, value) in headers.iter() {
+                            req_builder =
+                                req_builder.header(name.as_str(), value.to_str().unwrap_or(""));
+                        }
+
+                        if !body.is_empty() {
+                            req_builder = req_builder.body(body.to_vec());
                         }
 
                         let result = req_builder.send().await;
@@ -60,7 +72,7 @@ where
                         }
                     };
 
-                    let response = PayloadResponse {
+                    let response = ResponseMessage {
                         request,
                         result,
                         retries,

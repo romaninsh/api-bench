@@ -8,14 +8,19 @@ use std::time::Duration;
 use tokio::signal;
 use tokio::time::sleep;
 
-use api_bench::vantage_client::VantageApiClient;
+use api_bench::vantage_api_client::VantageApiClient;
 
 #[derive(Parser)]
 struct Args {
     #[arg(short = 'a', long, default_value = "3", help = "Number of auth tokens")]
     auth_tokens: usize,
 
-    #[arg(short, long, default_value = "3", help = "Number of worker threads")]
+    #[arg(
+        short = 'c',
+        long,
+        default_value = "3",
+        help = "Number of worker threads"
+    )]
     threads: usize,
 
     #[arg(
@@ -29,7 +34,7 @@ struct Args {
     url: String,
 
     #[arg(
-        short,
+        short = 'n',
         long,
         help = "Number of requests to send (unlimited if not specified)"
     )]
@@ -136,12 +141,12 @@ async fn main() -> Result<()> {
             client_builder.with_stats_interval(Duration::from_secs(interval_secs), |stats| {
                 println!(
                     "RPS: {} | Avg: {} | Total: {} | Errors: {} | Retries: {} | Latency: {}ms",
-                    stats.current_rps,
-                    stats.average_rps,
+                    stats.get_average_rps(),
+                    stats.get_average_rps(),
                     stats.total_requests,
                     stats.error_count,
                     stats.retry_count,
-                    stats.average_latency_ms
+                    stats.get_average_latency_ms()
                 );
             });
     }
@@ -159,7 +164,7 @@ async fn main() -> Result<()> {
         if let Some(timeout) = timeout_duration {
             sleep(timeout).await;
         } else {
-            std::future::pending().await;
+            std::future::pending::<()>().await;
         }
         "Timeout reached"
     };
@@ -195,7 +200,7 @@ fn parse_duration_secs(duration: &Decimal) -> Result<Duration> {
 }
 
 async fn request_loop(
-    client: VantageApiClient,
+    client: std::sync::Arc<VantageApiClient>,
     auth_tokens: Vec<String>,
     max_requests: Option<usize>,
 ) -> Result<()> {

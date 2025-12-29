@@ -1,4 +1,4 @@
-use crate::{PayloadResponse, dampener::apply_rate, payload_infinite_tester::PayloadRequest};
+use crate::{ResponseMessage, dampener::apply_rate, payload_infinite_tester::RequestMessage};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -8,7 +8,7 @@ use tokio::sync::{RwLock, mpsc};
 use tokio::time::{Duration, sleep};
 
 pub struct RateLimitedConcurrentRequestExecutor<T> {
-    pub receiver: mpsc::Receiver<PayloadResponse<T>>,
+    pub receiver: mpsc::Receiver<ResponseMessage<T>>,
     pub handles: Vec<tokio::task::JoinHandle<()>>,
     shared_state: Arc<RwLock<SharedRateLimitState>>,
 }
@@ -30,7 +30,7 @@ where
 {
     pub fn new(
         concurrency: usize,
-        request_receiver: mpsc::Receiver<PayloadRequest<T>>,
+        request_receiver: mpsc::Receiver<RequestMessage<T>>,
         rate_limit: Decimal,
         use_dampener: bool,
     ) -> (Self, Arc<RwLock<SharedRateLimitState>>) {
@@ -111,10 +111,22 @@ where
                         }
                     };
 
-                    let mut req_builder = client.get(&request.url);
+                    // Convert http::Request to reqwest::Request
+                    let method = request.request.method().as_str();
+                    let uri = request.request.uri().to_string();
+                    let headers = request.request.headers();
+                    let body = request.request.body();
 
-                    for (key, value) in &request.headers {
-                        req_builder = req_builder.header(key, value);
+                    let mut req_builder = client
+                        .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), uri);
+
+                    for (name, value) in headers.iter() {
+                        req_builder =
+                            req_builder.header(name.as_str(), value.to_str().unwrap_or(""));
+                    }
+
+                    if !body.is_empty() {
+                        req_builder = req_builder.body(body.to_vec());
                     }
 
                     // Track when HTTP request actually starts
@@ -140,7 +152,7 @@ where
                     let (result, response_started_at, response_completed_at) =
                         (result, Some(http_start), Some(http_end));
 
-                    let response = PayloadResponse {
+                    let response = ResponseMessage {
                         request,
                         result,
                         retries: 0,
