@@ -5,7 +5,7 @@ pub mod dampener;
 pub mod payload_infinite_tester;
 pub mod rate_limited_concurrent_request_executor;
 pub mod ui;
-pub mod vantage_api_client;
+// pub mod vantage_api_client;
 
 #[derive(Debug)]
 pub struct ResponseMessage<T> {
